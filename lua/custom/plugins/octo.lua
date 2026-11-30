@@ -18,6 +18,7 @@ return {
         vim.bo[ev.buf].swapfile = false
       end,
     })
+    vim.g.pr_review_copilot_allow_all = true -- Copilot pane: --allow-all (git push still denied)
     require('util.pr_review').setup()
   end,
   config = function()
