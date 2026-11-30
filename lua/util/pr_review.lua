@@ -76,7 +76,7 @@ end
 ---@param prompt string
 ---@param mode? '-i'|'-p'  interactive (default) or one-shot
 function M.copilot_cmd(prompt, mode)
-  return {
+  local cmd = {
     'copilot',
     mode or '-i',
     prompt,
@@ -86,7 +86,14 @@ function M.copilot_cmd(prompt, mode)
     M.script_dir,
     '--allow-tool',
     'shell(pr-review-draft:*)',
+    -- no file-access prompts; shell stays gated (PR content is untrusted and could
+    -- steer an unrestricted shell). vim.g.pr_review_copilot_allow_all = true for --allow-all.
+    '--allow-all-paths',
   }
+  if vim.g.pr_review_copilot_allow_all then
+    vim.list_extend(cmd, { '--allow-all', '--deny-tool', 'shell(git push)' })
+  end
+  return cmd
 end
 
 M.pane = nil -- tmux pane id or nvim terminal job/buffer of the Copilot session
@@ -95,12 +102,63 @@ local function tmux_pane_alive(id)
   return id and vim.fn.system({ 'tmux', 'display', '-p', '-t', id, '#{pane_id}' }):match '^%%' ~= nil
 end
 
+---Copilot pane for this cwd: the remembered one, else a tagged pane in this tmux
+---session (survives nvim restarts).
+local function find_tmux_pane()
+  local cwd = vim.fn.getcwd()
+  if M.pane and M.pane.tmux and M.pane.cwd == cwd and tmux_pane_alive(M.pane.tmux) then
+    return M.pane.tmux
+  end
+  local out = vim.fn.system { 'tmux', 'list-panes', '-s', '-F', '#{pane_id}\t#{@pr_review_copilot}' }
+  if vim.v.shell_error ~= 0 then
+    return nil
+  end
+  for line in out:gmatch '[^\n]+' do
+    local id, tag = line:match '^(%%%d+)\t(.*)$'
+    if id and tag == cwd then
+      return id
+    end
+  end
+end
+
+---Send text to the running Copilot session (if any) and focus it.
+---Newlines would submit early, so the text is sent as one line.
+---@return boolean sent
+local function send_to_copilot(text)
+  text = text:gsub('\n', ' ')
+  if vim.env.TMUX then
+    local id = find_tmux_pane()
+    if not id then
+      return false
+    end
+    M.pane = { tmux = id, cwd = vim.fn.getcwd() }
+    vim.fn.system { 'tmux', 'send-keys', '-t', id, '-l', text }
+    vim.fn.system { 'tmux', 'send-keys', '-t', id, 'Enter' }
+    vim.fn.system { 'tmux', 'select-pane', '-t', id }
+    return true
+  end
+  local p = M.pane
+  if p and p.chan and vim.api.nvim_buf_is_valid(p.buf) and vim.fn.jobwait({ p.chan }, 0)[1] == -1 then
+    vim.fn.chansend(p.chan, text .. '\r')
+    local win = vim.fn.bufwinid(p.buf)
+    if win ~= -1 then
+      vim.api.nvim_set_current_win(win)
+    end
+    return true
+  end
+  return false
+end
+
 ---Open Copilot CLI with a prompt: tmux split when inside tmux, else :terminal.
+---Reuses this repo's existing Copilot pane when there is one.
 ---Copilot runs without GH_TOKEN/proxy, authenticated as the work account via
 ---COPILOT_GITHUB_TOKEN (never the repo's gh account, e.g. stargate, whose org
 ---policy overrides the model) and talks to the API directly;
 ---the scripts/gh shim re-applies the repo's token/proxy from PR_REVIEW_*.
 function M.open_copilot(prompt)
+  if send_to_copilot(prompt) then
+    return
+  end
   -- tmux ignores `-e PATH=`, so set PATH via env(1) for both backends
   local cmd = { 'env' }
   for _, k in ipairs { 'GH_TOKEN', 'GITHUB_TOKEN', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy' } do
@@ -124,7 +182,8 @@ function M.open_copilot(prompt)
     if vim.v.shell_error ~= 0 then
       return notify('tmux split failed: ' .. out, vim.log.levels.ERROR)
     end
-    M.pane = { tmux = vim.trim(out) }
+    M.pane = { tmux = vim.trim(out), cwd = vim.fn.getcwd() }
+    vim.fn.system { 'tmux', 'set-option', '-p', '-t', M.pane.tmux, '@pr_review_copilot', M.pane.cwd }
   else
     vim.cmd 'botright vnew'
     local chan = vim.fn.jobstart(cmd, { term = true, env = env })
@@ -164,15 +223,7 @@ function M.ask_copilot()
       return
     end
     local text = ('About %s: %s (if it warrants a review comment, draft it with pr-review-draft)'):format(ref, q)
-    local p = M.pane
-    if p and p.tmux and tmux_pane_alive(p.tmux) then
-      vim.fn.system { 'tmux', 'send-keys', '-t', p.tmux, '-l', text }
-      vim.fn.system { 'tmux', 'send-keys', '-t', p.tmux, 'Enter' }
-    elseif p and p.chan and vim.api.nvim_buf_is_valid(p.buf) then
-      vim.fn.chansend(p.chan, text .. '\r')
-    else
-      M.open_copilot(text)
-    end
+    M.open_copilot(text)
   end)
 end
 
