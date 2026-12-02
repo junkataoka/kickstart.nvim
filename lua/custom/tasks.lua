@@ -9,7 +9,7 @@
 local M = {}
 
 M.root = vim.env.NOTES_MD_ROOT or vim.fn.expand '~/notes-md'
-M.agenda_dirs = { 'projects', 'meetings', 'people' }
+M.agenda_dirs = { 'projects', 'meetings' }
 M.stale_days = 14
 M.load_template = nil -- set via setup(); fn(path) -> string|nil
 
