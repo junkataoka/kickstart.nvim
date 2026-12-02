@@ -1,5 +1,6 @@
 -- Newest-first file picker over the working directories of ALL tmux panes
--- (every session/window, including this one) plus Copilot CLI session files.
+-- (every session/window, including this one), M.config.extra_roots (~/notes-md)
+-- and Copilot CLI session files.
 --
 -- Files are discovered on disk with `rg --files` (asynchronously), so files that
 -- were never opened or printed anywhere still show up. Ordering is by creation
@@ -10,6 +11,8 @@ M.config = {
   tmux = { 'tmux' }, -- command prefix, e.g. { 'tmux', '-L', 'socket' }
   rg = 'rg',
   copilot_root = '~/.copilot/session-state',
+  -- Always scanned, even when no tmux pane is in them (e.g. the LLM wiki)
+  extra_roots = { '~/notes-md' },
   -- Copilot session subtrees to include (relative to copilot_root); skips bulky metadata such as events.jsonl
   copilot_globs = { '*/files/**', '*/plan.md' },
   -- Excluded everywhere in addition to .gitignore/.ignore rules
@@ -116,6 +119,12 @@ function M.collect(cb)
   pane_dirs(vim.schedule_wrap(function(dirs, tmux_err)
     local errors = { tmux_err }
     table.insert(dirs, cwd)
+    for _, d in ipairs(M.config.extra_roots) do
+      local st = uv.fs_stat(realpath(d))
+      if st and st.type == 'directory' then
+        table.insert(dirs, d)
+      end
+    end
     local scans, notes = M.plan(dirs)
     local files, pending = {}, #scans
 
@@ -189,7 +198,7 @@ function M.pick()
         return
       end
       Snacks.picker.pick {
-        title = 'Recent files (tmux panes + Copilot)',
+        title = 'Recent files (tmux panes + notes + Copilot)',
         items = items,
         format = format,
         sort = { fields = { 'score:desc', 'idx' } },
