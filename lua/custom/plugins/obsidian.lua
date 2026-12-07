@@ -328,14 +328,14 @@ return {
         return
       end
 
-      -- Pin the buffer at invocation time. The async job takes 30-600s; by the
+      -- Pin the buffer at invocation time. The async job takes a few seconds; by the
       -- time stdout returns, the user may have switched buffers. Using `0`
       -- (current buffer) in the callback would land meetings in the wrong file.
       local target_bufnr = vim.api.nvim_get_current_buf()
       local target_name = vim.api.nvim_buf_get_name(target_bufnr)
       local target_label = target_name ~= '' and vim.fn.fnamemodify(target_name, ':t') or ('buffer ' .. target_bufnr)
 
-      vim.notify('Fetching meetings for ' .. date .. ' → ' .. target_label .. ' (this takes ~30-60s)...', vim.log.levels.INFO)
+      vim.notify('Fetching meetings for ' .. date .. ' → ' .. target_label .. ' (~5-10s)…', vim.log.levels.INFO)
 
       local timeout_ms = 600000 -- 10 minute timeout (matches shell script's `timeout 600`)
       local job_done = false
