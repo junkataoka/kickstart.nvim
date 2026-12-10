@@ -3,8 +3,10 @@
 -- Flow:
 --   <leader>op  pick PR            <leader>or  start/resume review (octo)
 --   <leader>oa  Copilot drafts review comments (tmux pane / terminal split)
---   <leader>oA  same, headless in the background (auto on opening a PR in octo)
---   <leader>oR  open/reload the review with Copilot's drafts
+--   (auto)      Copilot drafts in the background: on opening an unreviewed PR in
+--               octo, and (launchd: scripts/pr-review-auto) every PR where your
+--               review is requested. Drafts open in octo when ready.
+--   <leader>oP  Copilot-drafted reviews ready + all review-requested PRs
 --   <leader>or  resume → drafted comments appear inline; edit/delete them
 --   <leader>os  submit (summary prefilled from Copilot's draft)
 -- Copilot writes via scripts/pr-review-draft; nothing is published until submit.
@@ -14,6 +16,9 @@ M.script_dir = vim.fn.stdpath 'config' .. '/scripts'
 M.script = M.script_dir .. '/pr-review-draft'
 
 local function notify(msg, level)
+  if M.notifier then
+    return M.notifier(msg, level)
+  end
   vim.notify(msg, level or vim.log.levels.INFO, { title = 'PR review' })
 end
 
@@ -217,7 +222,19 @@ end
 ---Wrap a copilot argv so Copilot runs without the repo's GH_TOKEN/proxy while
 ---pr-review-draft/gh (scripts/gh shim) get them back via PR_REVIEW_*.
 ---@return string[] cmd, table env
-local function copilot_launch(copilot_argv)
+---gh env for `pr`: pr.user's account (who the review was requested from), else
+---the owner's account (nil pr: the cwd repo's account).
+local function gh_env(pr)
+  local gh_account = require 'util.gh_account'
+  if not pr then
+    return { GH_TOKEN = vim.env.GH_TOKEN, HTTPS_PROXY = gh_account.proxy }
+  end
+  local _, token, proxy = gh_account.for_pr(pr.repo:match '^[^/]+', pr.user)
+  return { GH_TOKEN = token or vim.env.GH_TOKEN, HTTPS_PROXY = proxy }
+end
+
+---@param pr? table  PR whose account/proxy pr-review-draft should use (default: cwd repo)
+local function copilot_launch(copilot_argv, pr)
   -- tmux ignores `-e PATH=`, so set PATH via env(1) for both backends
   local cmd = { 'env' }
   for _, k in ipairs { 'GH_TOKEN', 'GITHUB_TOKEN', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy' } do
@@ -226,10 +243,11 @@ local function copilot_launch(copilot_argv)
   table.insert(cmd, 'PATH=' .. M.script_dir .. ':' .. vim.env.PATH)
   vim.list_extend(cmd, copilot_argv)
   local gh_account = require 'util.gh_account'
+  local e = gh_env(pr)
   return cmd, {
     COPILOT_GITHUB_TOKEN = gh_account.token(vim.g.pr_review_copilot_user or gh_account.WORK_USER),
-    PR_REVIEW_GH_TOKEN = vim.env.GH_TOKEN,
-    PR_REVIEW_HTTPS_PROXY = gh_account.proxy,
+    PR_REVIEW_GH_TOKEN = e.GH_TOKEN,
+    PR_REVIEW_HTTPS_PROXY = e.HTTPS_PROXY,
   }
 end
 
@@ -278,29 +296,77 @@ function M.copilot_review()
   end)
 end
 
--- Background drafting: headless `copilot -p` drafts into the pending review while
--- you do something else; when done, the review opens/reloads (if you're on that
--- PR) or you get a notification (<leader>oR opens it).
--- Safety: the PR is prefetched by nvim, so Copilot gets no gh access; the only
--- shell command it may run is pr-review-draft (no --allow-all, even if set for the pane).
+-- Background drafting: headless `copilot -p` drafts into the pending review.
+-- Triggers: opening an unreviewed PR in octo, and the launchd
+-- job scripts/pr-review-auto (every open PR where your review is requested).
+-- When done the review opens/reloads if you're on that PR; otherwise the PR is
+-- marked ready: <leader>oP lists them, and opening one in octo resumes its review.
+-- Safety: the PR is prefetched, so Copilot gets no gh access; the only shell
+-- command it may run is pr-review-draft (no --allow-all, even if set for the pane).
 -- vim.g.pr_review_auto_draft = false disables the automatic run on opening a PR.
-M.jobs = {} -- PR url -> running background draft
+M.jobs = {} -- PR url -> running background draft (this process)
 M.auto_seen = {} -- PR urls already considered this session
 M.last_done = nil -- PR of the most recently finished background draft
+
+local function state_dir()
+  return vim.fn.fnamemodify(summary_path('x', 'x', 0), ':h')
+end
 
 local function state_file(pr, ext)
   local owner, name = pr.repo:match '^([^/]+)/(.+)$'
   return (summary_path(owner, name, pr.number):gsub('%.md$', ext))
 end
 
----gh with the repo's account + proxy (same as the review pane's shim).
-local function gh(args, cb)
-  local env = { GH_TOKEN = vim.env.GH_TOKEN, HTTPS_PROXY = require('util.gh_account').proxy }
-  vim.system(vim.list_extend({ 'gh' }, args), { text = true, env = env }, function(res)
+local function pr_from_url(url)
+  local repo, n = (url or ''):match 'github%.com/([^/]+/[^/]+)/pull/(%d+)'
+  return repo and make_pr(repo, n) or nil
+end
+M.pr_from_url = pr_from_url
+
+-- Markers shared by nvim and the launchd job: .lock = being drafted (stale after
+-- 1h), .ready = drafted but not opened yet, .auto = handled by the launchd job.
+local function locked(pr)
+  local t = vim.fn.getftime(state_file(pr, '.lock'))
+  return t > 0 and os.time() - t < 3600
+end
+
+local function release(pr)
+  M.jobs[pr.url] = nil
+  os.remove(state_file(pr, '.lock'))
+end
+
+---gh as `pr`'s owner account + proxy (nil pr: the cwd repo's, like the pane's shim).
+local function gh(args, cb, pr)
+  vim.system(vim.list_extend({ 'gh' }, args), { text = true, env = gh_env(pr) }, function(res)
     vim.schedule(function()
       cb(res)
     end)
   end)
+end
+
+---Resume the review once `pr`'s octo buffer is current (consumes its .ready mark).
+M.resuming = {}
+local function resume_when_loaded(pr, tries)
+  if not tries then
+    if M.resuming[pr.url] then
+      return
+    end
+    M.resuming[pr.url], tries = true, 0
+  end
+  local b = _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
+  if b and b.isPullRequest and b:isPullRequest() and b.number == pr.number then
+    M.resuming[pr.url] = nil
+    os.remove(state_file(pr, '.ready'))
+    return require('octo.reviews').resume_review()
+  end
+  if tries < 50 then
+    vim.defer_fn(function()
+      resume_when_loaded(pr, tries + 1)
+    end, 200)
+  else
+    M.resuming[pr.url] = nil
+    notify('PR buffer did not load; run <leader>or', vim.log.levels.WARN)
+  end
 end
 
 ---Open (or reload) the octo review of `pr`. Skips the reload when an octo buffer
@@ -315,69 +381,74 @@ function M.open_review(pr)
   if current and current.pull_request and current.pull_request.number == pr.number and current.pull_request.repo == pr.repo then
     for _, b in ipairs(vim.api.nvim_list_bufs()) do
       if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.api.nvim_buf_get_name(b):match '^octo://' then
-        return notify('unsaved octo comment; save it, then <leader>oR to reload drafts', vim.log.levels.WARN)
+        return notify('unsaved octo comment; save it, then <leader>or to load drafts', vim.log.levels.WARN)
       end
     end
     reviews.close(vim.api.nvim_get_current_tabpage())
   end
+  require('util.gh_account').use_owner(pr.repo:match '^[^/]+', pr.user)
   vim.cmd('Octo ' .. pr.url)
-  local tries = 0
-  local function resume()
-    tries = tries + 1
-    local b = _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
-    if b and b.isPullRequest and b:isPullRequest() and b.number == pr.number then
-      return reviews.resume_review()
-    end
-    if tries < 50 then
-      vim.defer_fn(resume, 200)
-    else
-      notify('PR buffer did not load; run <leader>or', vim.log.levels.WARN)
-    end
-  end
-  resume()
+  resume_when_loaded(pr)
 end
 
-local function on_draft_done(pr, res, started)
-  M.jobs[pr.url] = nil
+---@param opts {on_exit?: fun(status: 'ok'|'failed'|'prefetch_failed', n?: integer)}
+local function on_draft_done(pr, res, started, opts)
+  release(pr)
   local mins = math.floor((os.time() - started) / 60 + 0.5)
-  local f = io.open(state_file(pr, '.log'), 'w')
+  local log = state_file(pr, '.log')
+  local f = io.open(log, 'w')
   if f then
     f:write(res.stdout or '', '\n--- stderr ---\n', res.stderr or '')
     f:close()
   end
   if res.code ~= 0 then
     local err = vim.trim(res.stderr or ''):sub(-300)
-    return notify(('Copilot draft for #%d failed (%d): %s\nlog: %s'):format(pr.number, res.code, err, state_file(pr, '.log')), vim.log.levels.ERROR)
+    notify(('Copilot draft for %s#%d failed (%d): %s\nlog: %s'):format(pr.repo, pr.number, res.code, err, log), vim.log.levels.ERROR)
+    return opts.on_exit and opts.on_exit 'failed'
   end
   M.last_done = pr
-  local cmd, env = copilot_launch { M.script, 'status', pr.url }
+  local cmd, env = copilot_launch({ M.script, 'status', pr.url }, pr)
   vim.system(cmd, { text = true, env = env }, function(st)
     vim.schedule(function()
       local n = select(2, ('\n' .. (st.stdout or '')):gsub('\n%S+:%d+', ''))
+      if st.code ~= 0 or (st.stdout or ''):match 'no pending review' then
+        notify(('Copilot finished %s#%d but no pending review was created\nlog: %s'):format(pr.repo, pr.number, log), vim.log.levels.ERROR)
+        return opts.on_exit and opts.on_exit 'failed'
+      end
       local here = M.octo_pr()
       local viewing = here and here.url == pr.url
-      notify(('Copilot drafted %d comment(s) for #%d in ~%dm%s'):format(n, pr.number, mins, viewing and '' or ' — <leader>oR to open'))
+      if not viewing then
+        local ok, meta = pcall(vim.json.decode, table.concat(vim.fn.readfile(state_file(pr, '.pr.json')), '\n'))
+        vim.fn.writefile({ pr.url, ok and meta.title or '', tostring(n), pr.user or '' }, state_file(pr, '.ready'))
+      end
+      notify(('Copilot drafted %d comment(s) for %s#%d in ~%dm%s'):format(n, pr.repo, pr.number, mins, viewing and '' or ' — <leader>oP to review'))
       if viewing then
         M.open_review(pr)
       end
+      return opts.on_exit and opts.on_exit('ok', n)
     end)
   end)
 end
 
 ---Draft `pr` in the background (prefetch PR, then headless Copilot).
-function M.background_draft(pr)
-  if M.jobs[pr.url] then
-    return notify(('Copilot is already drafting #%d'):format(pr.number))
+---@param opts? {cwd?: string, on_exit?: fun(status: string, n?: integer)}
+function M.background_draft(pr, opts)
+  opts = opts or {}
+  if M.jobs[pr.url] or locked(pr) then
+    notify(('Copilot is already drafting %s#%d'):format(pr.repo, pr.number))
+    return opts.on_exit and opts.on_exit 'failed'
   end
   M.jobs[pr.url] = true
   local ctx = { meta = state_file(pr, '.pr.json'), diff = state_file(pr, '.diff') }
-  vim.fn.mkdir(vim.fn.fnamemodify(ctx.meta, ':h'), 'p')
+  vim.fn.mkdir(state_dir(), 'p')
+  vim.fn.writefile({ tostring(vim.fn.getpid()) }, state_file(pr, '.lock'))
   local fields = 'title,body,author,baseRefName,headRefName,headRefOid,files,labels'
   gh({ 'pr', 'view', pr.url, '--json', fields }, function(meta)
     gh({ 'pr', 'diff', pr.url }, function(diff)
       if meta.code ~= 0 or diff.code ~= 0 then
-        M.jobs[pr.url] = nil
-        return notify('prefetch failed: ' .. vim.trim((meta.stderr or '') .. (diff.stderr or '')), vim.log.levels.ERROR)
+        release(pr)
+        notify('prefetch failed: ' .. vim.trim((meta.stderr or '') .. (diff.stderr or '')), vim.log.levels.ERROR)
+        return opts.on_exit and opts.on_exit 'prefetch_failed'
       end
       vim.fn.writefile(vim.split(meta.stdout, '\n'), ctx.meta)
       vim.fn.writefile(vim.split(diff.stdout, '\n'), ctx.diff)
@@ -385,38 +456,31 @@ function M.background_draft(pr)
         'copilot', '-p', M.copilot_prompt(pr, ctx),
         '--model', vim.g.pr_review_copilot_model or 'claude-opus-5.5',
         '--add-dir', M.script_dir,
-        '--add-dir', vim.fn.fnamemodify(ctx.meta, ':h'),
+        '--add-dir', state_dir(),
         '--allow-tool', 'shell(pr-review-draft:*)',
         '--allow-all-paths',
       }
-      local cmd, env = copilot_launch(argv)
+      local cmd, env = copilot_launch(argv, pr)
       local started = os.time()
-      local ok, job = pcall(vim.system, cmd, { text = true, env = env, cwd = vim.fn.getcwd() }, function(res)
+      local ok, job = pcall(vim.system, cmd, { text = true, env = env, cwd = opts.cwd or vim.fn.getcwd() }, function(res)
         vim.schedule(function()
-          on_draft_done(pr, res, started)
+          on_draft_done(pr, res, started, opts)
         end)
       end)
       if not ok then
-        M.jobs[pr.url] = nil
-        return notify('failed to start copilot: ' .. tostring(job), vim.log.levels.ERROR)
+        release(pr)
+        notify('failed to start copilot: ' .. tostring(job), vim.log.levels.ERROR)
+        return opts.on_exit and opts.on_exit 'failed'
       end
       M.jobs[pr.url] = job
-      notify(('Copilot drafting #%d in background — you will be notified'):format(pr.number))
-    end)
-  end)
+      notify(('Copilot drafting %s#%d in background — you will be notified'):format(pr.repo, pr.number))
+    end, pr)
+  end, pr)
 end
 
----Auto-draft on opening a PR in octo: once per PR per session, only for open,
----non-draft PRs you didn't author that have no drafted comments yet.
-function M.maybe_auto_draft()
-  if vim.g.pr_review_auto_draft == false then
-    return
-  end
-  local pr = M.octo_pr()
-  if not pr or M.auto_seen[pr.url] or M.jobs[pr.url] then
-    return
-  end
-  M.auto_seen[pr.url] = true
+---Should Copilot draft `pr`? cb(true) for open, non-draft PRs you didn't author
+---and haven't reviewed or drafted yet; cb(false, reason) otherwise.
+function M.precheck(pr, cb)
   local owner, name = pr.repo:match '^([^/]+)/(.+)$'
   gh({
     'api', 'graphql', '-f', 'o=' .. owner, '-f', 'r=' .. name, '-F', 'n=' .. pr.number,
@@ -424,18 +488,182 @@ function M.maybe_auto_draft()
       state isDraft viewerDidAuthor reviews(last:100){nodes{viewerDidAuthor state comments{totalCount}}}}}}]],
     '-q', '.data.repository.pullRequest | [.reviews.nodes[] | select(.viewerDidAuthor)] as $m | "\\(.state) \\(.isDraft) \\(.viewerDidAuthor) \\([$m[] | select(.state == "PENDING") | .comments.totalCount] | add // 0) \\([$m[] | select(.state != "PENDING")] | length)"',
   }, function(res)
-    -- skip: closed/draft PRs, your own PRs, already drafted, or already reviewed by you
     local state, draft, mine, pending, reviewed = vim.trim(res.stdout or ''):match '^(%S+) (%S+) (%S+) (%d+) (%d+)$'
-    if res.code ~= 0 or state ~= 'OPEN' or draft == 'true' or mine == 'true' or tonumber(pending) > 0 or tonumber(reviewed) > 0 then
-      return
+    if res.code ~= 0 or not state then
+      return cb(false, 'error: ' .. vim.trim(res.stderr or ''))
+    elseif state ~= 'OPEN' or draft == 'true' then
+      return cb(false, 'not open')
+    elseif mine == 'true' then
+      return cb(false, 'own PR')
+    elseif tonumber(pending) > 0 or tonumber(reviewed) > 0 then
+      return cb(false, 'already reviewed/drafted')
     end
-    M.background_draft(pr)
+    cb(true)
+  end, pr)
+end
+
+---On entering an octo PR: resume its review if Copilot drafted it in the
+---background, else auto-draft it (once per PR per session) if precheck passes.
+function M.on_octo_enter()
+  local repo, num = vim.api.nvim_buf_get_name(0):match '^octo://([^/]+/[^/]+)/pull/(%d+)$'
+  if not repo then
+    return
+  end
+  local pr = make_pr(repo, num)
+  if vim.fn.filereadable(state_file(pr, '.ready')) == 1 and not require('octo.reviews').get_current_review() then
+    return resume_when_loaded(pr)
+  end
+  if vim.g.pr_review_auto_draft == false or M.auto_seen[pr.url] or M.jobs[pr.url] or locked(pr) then
+    return
+  end
+  M.auto_seen[pr.url] = true
+  M.precheck(pr, function(ok)
+    if ok then
+      M.background_draft(pr)
+    end
   end)
 end
 
----<leader>oA: background draft for the PR in context (no auto-draft checks).
-function M.background_review()
-  M.current_pr(M.background_draft)
+---Ready (drafted, not yet opened) reviews: list of {pr, title, n}.
+function M.ready()
+  local items = {}
+  for _, file in ipairs(vim.fn.glob(state_dir() .. '/*.ready', false, true)) do
+    local lines = vim.fn.readfile(file)
+    local pr = pr_from_url(lines[1])
+    if pr then
+      pr.user = (lines[4] or '') ~= '' and lines[4] or nil
+      table.insert(items, { pr = pr, title = lines[2] or '', n = tonumber(lines[3]) or 0, file = file })
+    end
+  end
+  return items
+end
+
+local REQUESTED = 'Octo search is:pr is:open review-requested:@me'
+
+---<leader>oP: Copilot-drafted reviews ready to read, else all review-requested PRs.
+function M.pick_ready()
+  local items = M.ready()
+  if #items == 0 then
+    return vim.cmd(REQUESTED)
+  end
+  table.insert(items, { all = true })
+  vim.ui.select(items, {
+    prompt = 'Copilot-drafted reviews',
+    format_item = function(it)
+      if it.all then
+        return 'All review-requested PRs…'
+      end
+      return ('%s#%d  %s  (%d comments)'):format(it.pr.repo, it.pr.number, it.title, it.n)
+    end,
+  }, function(it)
+    if it and it.all then
+      vim.cmd(REQUESTED)
+    elseif it then
+      M.open_review(it.pr)
+    end
+  end)
+end
+
+---Local clone of `repo` under ~/projects (Copilot's cwd, for context), else nil.
+local function find_clone(repo)
+  local pat = '[:/]' .. vim.pesc(repo:lower()) .. '$'
+  for _, dir in ipairs(vim.fn.glob(vim.env.HOME .. '/projects/*', false, true)) do
+    local r = vim.system({ 'git', '-C', dir, 'remote', 'get-url', 'origin' }, { text = true }):wait()
+    if r.code == 0 and vim.trim(r.stdout):lower():gsub('%.git$', ''):match(pat) then
+      return dir
+    end
+  end
+end
+
+---Alert outside nvim: tmux message on every client + macOS notification.
+local function alert(msg, url)
+  local clients = vim.system({ 'tmux', 'list-clients', '-F', '#{client_name}' }, { text = true }):wait()
+  for _, c in ipairs(clients.code == 0 and vim.split(vim.trim(clients.stdout), '\n') or {}) do
+    if c ~= '' then
+      vim.system({ 'tmux', 'display-message', '-c', c, '-d', '10000', msg }):wait()
+    end
+  end
+  if vim.fn.executable 'terminal-notifier' == 1 then
+    local args = { 'terminal-notifier', '-title', 'PR review', '-message', msg, '-group', 'pr-review-' .. (url or '') }
+    if url then
+      vim.list_extend(args, { '-open', url })
+    end
+    vim.system(args):wait()
+  end
+end
+
+---launchd entry (scripts/pr-review-auto): draft every open PR where your review
+---is requested and that you haven't reviewed or drafted, one at a time.
+---Each PR is handled once (.auto marker); network failures are retried next run.
+---@param opts? {dry_run?: boolean}
+function M.run_requested(opts)
+  opts = opts or {}
+  local gh_account = require 'util.gh_account'
+  M.notifier = function(msg)
+    io.stdout:write(os.date '%H:%M:%S ' .. msg .. '\n')
+  end
+  local prs, seen = {}, {}
+  for _, acct in ipairs(gh_account.accounts()) do
+    local token = gh_account.token(acct.user)
+    if token then
+      local r = vim
+        .system({ 'gh', 'search', 'prs', '--review-requested=@me', '--state=open', '--draft=false', '--json', 'url', '--limit', '50' }, {
+          text = true,
+          env = { GH_TOKEN = token, HTTPS_PROXY = acct.proxy },
+        })
+        :wait()
+      if r.code ~= 0 then
+        notify(('search failed for %s: %s'):format(acct.user, vim.trim(r.stderr or '')))
+      else
+        for _, it in ipairs(vim.json.decode(r.stdout)) do
+          local pr = pr_from_url(it.url)
+          if pr and not seen[pr.url] then
+            seen[pr.url], pr.user = true, acct.user
+            table.insert(prs, pr)
+          end
+        end
+      end
+    end
+  end
+  notify(('%d review-requested PR(s)'):format(#prs))
+  for _, pr in ipairs(prs) do
+    if vim.fn.filereadable(state_file(pr, '.auto')) == 0 and not locked(pr) then
+      local ok, reason
+      M.precheck(pr, function(v, why)
+        ok, reason = v, why
+      end)
+      vim.wait(60000, function()
+        return ok ~= nil
+      end, 100)
+      if ok and opts.dry_run then
+        notify('would draft ' .. pr.url)
+      elseif ok then
+        local status, n
+        M.background_draft(pr, {
+          cwd = find_clone(pr.repo) or state_dir(),
+          on_exit = function(s, count)
+            status, n = s, count
+          end,
+        })
+        vim.wait(60 * 60 * 1000, function()
+          return status ~= nil
+        end, 1000)
+        if status ~= 'prefetch_failed' then
+          vim.fn.writefile({ os.date '!%FT%TZ', status or 'timeout' }, state_file(pr, '.auto'))
+        end
+        if status == 'ok' then
+          alert(('Copilot drafted %d comment(s): %s#%d — <leader>oP in nvim'):format(n or 0, pr.repo, pr.number), pr.url)
+        elseif status == 'failed' or status == nil then
+          alert(('Copilot draft failed: %s#%d (see %s)'):format(pr.repo, pr.number, state_file(pr, '.log')), pr.url)
+        end
+      elseif ok == false and reason and not reason:match '^error' then
+        notify(('skip %s: %s'):format(pr.url, reason))
+        vim.fn.writefile({ os.date '!%FT%TZ', 'skipped: ' .. reason }, state_file(pr, '.auto'))
+      else
+        notify(('skip %s for now: %s'):format(pr.url, reason or 'precheck timeout'))
+      end
+    end
+  end
 end
 
 ---<leader>oq: send file:line(s) + a question to the running Copilot session.
@@ -661,7 +889,7 @@ function M.setup()
     vim.keymap.set(mode or 'n', lhs, rhs, { desc = desc })
   end
   map('<leader>op', '<cmd>Octo pr list<CR>', 'PR: [p]ick open PR')
-  map('<leader>oP', '<cmd>Octo search is:pr is:open review-requested:@me<CR>', 'PR: review-requested (@me)')
+  map('<leader>oP', M.pick_ready, 'PR: Copilot-drafted reviews / review-requested (@me)')
   map('<leader>oo', '<cmd>Octo pr<CR>', 'PR: [o]pen current branch PR')
   map('<leader>ok', '<cmd>Octo pr checkout<CR>', 'PR: chec[k]out')
   map('<leader>or', '<cmd>Octo review<CR>', 'Review: start/[r]esume')
@@ -672,17 +900,19 @@ function M.setup()
   map('<leader>of', '<cmd>Octo pr changes<CR>', 'PR: changed [f]iles')
   map('<leader>ob', '<cmd>Octo pr browser<CR>', 'PR: open in [b]rowser')
   map('<leader>oa', M.copilot_review, 'Copilot: draft review ([a]gent)')
-  map('<leader>oA', M.background_review, 'Copilot: draft review in background')
-  map('<leader>oR', function()
-    M.open_review()
-  end, 'Review: open/reload with Copilot drafts')
   vim.api.nvim_create_autocmd('BufEnter', {
     group = vim.api.nvim_create_augroup('PrReviewAutoDraft', { clear = true }),
     pattern = 'octo://*',
     callback = function()
-      vim.schedule(M.maybe_auto_draft)
+      vim.schedule(M.on_octo_enter)
     end,
   })
+  vim.defer_fn(function()
+    local n = #M.ready()
+    if n > 0 then
+      notify(('%d Copilot-drafted review(s) ready — <leader>oP'):format(n))
+    end
+  end, 1500)
   map('<leader>oq', M.ask_copilot, 'Copilot: ask about line/selection', { 'n', 'x' })
   map('<leader>oi', M.draft_status, 'Review: drafted comments [i]nfo')
   map('<leader>ow', M.toggle_wrap, 'Review: toggle diff [w]rap')

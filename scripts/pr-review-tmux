@@ -1,0 +1,9 @@
+#!/bin/sh
+# tmux status: Copilot review drafts in progress (⟳N) / ready to read (PR✎N, <leader>oP)
+cd "${XDG_STATE_HOME:-$HOME/.local/state}/pr-review" 2>/dev/null || exit 0
+now=$(date +%s); d=0
+for f in *.lock; do [ -e "$f" ] && [ $((now - $(stat -f %m "$f"))) -lt 3600 ] && d=$((d + 1)); done
+r=$(ls *.ready 2>/dev/null | wc -l | tr -d ' ')
+[ "$d" -gt 0 ] && printf '#[fg=#89b4fa]⟳%s ' "$d"
+[ "$r" -gt 0 ] && printf '#[fg=#f9e2af]PR✎%s ' "$r"
+exit 0

@@ -1,0 +1,66 @@
+#!/usr/bin/env -S nvim -l
+-- Copilot drafts a pending review for every open PR where your review is
+-- requested (all gh accounts), so it's ready to read in nvim (<leader>oP).
+-- Usage: pr-review-auto [--dry-run] | --install [minutes] | --uninstall | --status
+-- --install runs it every N minutes (default 15) via launchd; log: /tmp/pr-review-auto.log
+local cfg = vim.fn.stdpath 'config'
+package.path = cfg .. '/lua/?.lua;' .. cfg .. '/lua/?/init.lua;' .. package.path
+
+-- launchd has no shell env: load the cached personal PAT like zshrc's __load_pat
+-- (gh_account prefers it; gh's own personal token lacks SSO for the microsoft org)
+if not vim.env.GITHUB_PAT_PERSONAL then
+  local f = vim.env.HOME .. '/.cache/gh-pat/junkataoka'
+  if vim.fn.filereadable(f) == 1 then
+    vim.env.GITHUB_PAT_PERSONAL = vim.trim(vim.fn.readfile(f)[1] or '')
+  end
+end
+
+local function say(s)
+  io.stdout:write(s, '\n')
+end
+
+local LABEL = 'com.junkataoka.pr-review-auto'
+local PLIST = vim.env.HOME .. '/Library/LaunchAgents/' .. LABEL .. '.plist'
+local LOG = '/tmp/pr-review-auto.log'
+local uid = vim.trim(vim.fn.system 'id -u')
+
+local function launchctl(...)
+  local r = vim.system({ 'launchctl', ... }, { text = true }):wait()
+  return r.code, vim.trim((r.stdout or '') .. (r.stderr or ''))
+end
+
+local cmd = arg[1]
+if cmd == '--install' then
+  local minutes = tonumber(arg[2]) or 15
+  local path = table.concat({ vim.fn.fnamemodify(vim.fn.exepath 'copilot', ':h'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin' }, ':')
+  local plist = ([[<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array><string>%s</string><string>-l</string><string>%s</string></array>
+  <key>StartInterval</key><integer>%d</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>%s</string></dict>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+]]):format(LABEL, vim.fn.exepath 'nvim', cfg .. '/scripts/pr-review-auto', minutes * 60, path, LOG, LOG)
+  vim.fn.writefile(vim.split(plist, '\n'), PLIST)
+  launchctl('bootout', 'gui/' .. uid .. '/' .. LABEL)
+  local code, out = launchctl('bootstrap', 'gui/' .. uid, PLIST)
+  say(code == 0 and ('installed: every %d min, log %s'):format(minutes, LOG) or ('bootstrap failed: ' .. out))
+  os.exit(code)
+elseif cmd == '--uninstall' then
+  launchctl('bootout', 'gui/' .. uid .. '/' .. LABEL)
+  os.remove(PLIST)
+  say 'uninstalled'
+  os.exit(0)
+elseif cmd == '--status' then
+  local code, out = launchctl('print', 'gui/' .. uid .. '/' .. LABEL)
+  say(code == 0 and (out:match 'state = [^\n]+' or 'loaded') or 'not installed')
+  say(('ready: %d'):format(#require('util.pr_review').ready()))
+  os.exit(0)
+end
+
+say(os.date '--- %F %T')
+require('util.pr_review').run_requested { dry_run = cmd == '--dry-run' }
