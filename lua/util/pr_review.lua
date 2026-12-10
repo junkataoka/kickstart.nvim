@@ -98,8 +98,28 @@ end
 
 M.pane = nil -- tmux pane id or nvim terminal job/buffer of the Copilot session
 
+---Pane exists and still runs Copilot (not a shell left after Copilot exited).
 local function tmux_pane_alive(id)
-  return id and vim.fn.system({ 'tmux', 'display', '-p', '-t', id, '#{pane_id}' }):match '^%%' ~= nil
+  if not id then
+    return false
+  end
+  local out = vim.fn.system { 'tmux', 'display', '-p', '-t', id, '#{pane_id}\t#{pane_current_command}' }
+  local pid, cmd = out:match '^(%%%d+)\t(%S*)'
+  return pid ~= nil and not vim.tbl_contains({ 'zsh', 'bash', 'sh', 'fish' }, cmd)
+end
+
+---Bring the Copilot pane next to this nvim if it lives in another tmux window.
+local function show_tmux_pane(id)
+  local here = vim.env.TMUX_PANE
+  if here then
+    local win = function(p)
+      return vim.trim(vim.fn.system { 'tmux', 'display', '-p', '-t', p, '#{window_id}' })
+    end
+    if win(id) ~= win(here) then
+      vim.fn.system { 'tmux', 'join-pane', '-h', '-l', '45%', '-s', id, '-t', here }
+    end
+  end
+  vim.fn.system { 'tmux', 'select-pane', '-t', id }
 end
 
 ---Copilot pane for this cwd: the remembered one, else a tagged pane in this tmux
@@ -115,7 +135,7 @@ local function find_tmux_pane()
   end
   for line in out:gmatch '[^\n]+' do
     local id, tag = line:match '^(%%%d+)\t(.*)$'
-    if id and tag == cwd then
+    if id and tag == cwd and tmux_pane_alive(id) then
       return id
     end
   end
@@ -134,7 +154,7 @@ local function send_to_copilot(text)
     M.pane = { tmux = id, cwd = vim.fn.getcwd() }
     vim.fn.system { 'tmux', 'send-keys', '-t', id, '-l', text }
     vim.fn.system { 'tmux', 'send-keys', '-t', id, 'Enter' }
-    vim.fn.system { 'tmux', 'select-pane', '-t', id }
+    show_tmux_pane(id)
     return true
   end
   local p = M.pane
@@ -174,6 +194,9 @@ function M.open_copilot(prompt)
   }
   if vim.env.TMUX then
     local args = { 'tmux', 'split-window', '-h', '-l', '45%', '-P', '-F', '#{pane_id}', '-c', vim.fn.getcwd() }
+    if vim.env.TMUX_PANE then
+      vim.list_extend(args, { '-t', vim.env.TMUX_PANE })
+    end
     for k, v in pairs(env) do
       vim.list_extend(args, { '-e', k .. '=' .. v })
     end
