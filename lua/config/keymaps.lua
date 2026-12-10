@@ -34,6 +34,29 @@ vim.keymap.set({ 'n', 'i', 'v', 's', 'x', 'c', 'o', 't' }, '<C-[>', '<Esc>', { d
 -- Diagnostic keymaps (not <leader>q: that would delay the <leader>q* session maps)
 vim.keymap.set('n', '<leader>sq', vim.diagnostic.setloclist, { desc = 'Diagnostics to loclist' })
 
+-- Quit everything in one key. Saves modified file buffers and stops terminal jobs
+-- (lazygit/copilot panes) so they don't block :qa; then prompts only for what's left
+-- (e.g. unsaved scratch/octo buffers). <leader>qQ discards everything.
+local function quit_all(force)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) then
+      local bo = vim.bo[buf]
+      if bo.buftype == 'terminal' then
+        pcall(vim.fn.jobstop, vim.b[buf].terminal_job_id)
+      elseif not force and bo.buftype == '' and bo.modified and not bo.readonly and vim.api.nvim_buf_get_name(buf) ~= '' then
+        vim.api.nvim_buf_call(buf, function()
+          pcall(vim.cmd, 'silent update')
+        end)
+      end
+    end
+  end
+  vim.cmd(force and 'qa!' or 'confirm qa')
+end
+vim.keymap.set('n', '<leader>qq', quit_all, { desc = 'Save all & quit' })
+vim.keymap.set('n', '<leader>qQ', function()
+  quit_all(true)
+end, { desc = 'Force quit (discard changes)' })
+
 -- Exit terminal mode
 vim.keymap.set('t', '<Esc><Esc>', '<C-\\><C-n>', { desc = 'Exit terminal mode' })
 
