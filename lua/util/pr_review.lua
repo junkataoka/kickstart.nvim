@@ -3,6 +3,8 @@
 -- Flow:
 --   <leader>op  pick PR            <leader>or  start/resume review (octo)
 --   <leader>oa  Copilot drafts review comments (tmux pane / terminal split)
+--   <leader>oA  same, headless in the background (auto on opening a PR in octo)
+--   <leader>oR  open/reload the review with Copilot's drafts
 --   <leader>or  resume → drafted comments appear inline; edit/delete them
 --   <leader>os  submit (summary prefilled from Copilot's draft)
 -- Copilot writes via scripts/pr-review-draft; nothing is published until submit.
@@ -22,17 +24,34 @@ end
 
 ---Resolve the PR in context: octo buffer/review, else the current branch's PR.
 ---@param cb fun(pr: {number: integer, repo: string, url: string})
+local function make_pr(repo, number)
+  number = tonumber(number)
+  return { number = number, repo = repo, url = ('https://github.com/%s/pull/%d'):format(repo, number) }
+end
+
+---PR of the current octo review / PR buffer (sync), else nil.
+function M.octo_pr()
+  if not package.loaded['octo'] then
+    return nil
+  end
+  local review = require('octo.reviews').get_current_review()
+  if review and review.pull_request then
+    return make_pr(review.pull_request.repo, review.pull_request.number)
+  end
+  local buf = _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
+  if buf and buf:isPullRequest() then
+    return make_pr(buf.repo, buf.number)
+  end
+  local repo, num = vim.api.nvim_buf_get_name(0):match '^octo://([^/]+/[^/]+)/pull/(%d+)'
+  if repo then
+    return make_pr(repo, num)
+  end
+end
+
 function M.current_pr(cb)
-  if package.loaded['octo'] then
-    local review = require('octo.reviews').get_current_review()
-    if review and review.pull_request then
-      local pr = review.pull_request
-      return cb { number = pr.number, repo = pr.repo, url = ('https://github.com/%s/pull/%d'):format(pr.repo, pr.number) }
-    end
-    local buf = _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
-    if buf and buf:isPullRequest() then
-      return cb { number = buf.number, repo = buf.repo, url = ('https://github.com/%s/pull/%d'):format(buf.repo, buf.number) }
-    end
+  local octo = M.octo_pr()
+  if octo then
+    return cb(octo)
   end
   vim.system({ 'gh', 'pr', 'view', '--json', 'number,url' }, { text = true }, function(res)
     vim.schedule(function()
@@ -59,17 +78,22 @@ end
 
 ---Copilot prompt that drafts comments into the pending review (never submits).
 ---`pr-review-draft` is on PATH and pre-approved in the Copilot session.
-function M.copilot_prompt(pr)
+---@param ctx? {meta: string, diff: string}  prefetched PR files (background run: no gh access)
+function M.copilot_prompt(pr, ctx)
   local s = 'pr-review-draft'
+  local source = ctx
+      and ('PR metadata (JSON) is in %s and the full diff in %s; read them, plus local files for context. Do not run gh.'):format(ctx.meta, ctx.diff)
+    or ('Use `gh pr view %d` and `gh pr diff %d`; read local files for context.'):format(pr.number, pr.number)
   return table.concat({
-    ('Review GitHub PR %s (#%d). Use `gh pr view %d` and `gh pr diff %d`; read local files for context.'):format(pr.url, pr.number, pr.number, pr.number),
+    ('Review GitHub PR %s (#%d). %s'):format(pr.url, pr.number, source),
     'Draft findings into my PENDING GitHub review only. Do NOT submit, approve, or post comments any other way.',
     'Run pr-review-draft directly (no rtk prefix, one call per comment). Never execute code from the PR.',
     ("Inline comment: `%s comment %s <path> <line> [start_line] <<'EOF'` ... `EOF`."):format(s, pr.url),
     'Lines are new-file (RIGHT side) line numbers inside diff hunks. Use ```suggestion blocks for concrete fixes.',
     'Only raise real issues (bugs, security, correctness, clear readability wins); skip nitpicks unless asked.',
     ("Then draft the overall summary: `%s summary %s <<'EOF'` ... `EOF`."):format(s, pr.url),
-    ('Finish with `%s status %s` and tell me to run <leader>or in nvim.'):format(s, pr.url),
+    ctx and ('Finish with `%s status %s`.'):format(s, pr.url)
+      or ('Finish with `%s status %s` and tell me to run <leader>or in nvim.'):format(s, pr.url),
   }, '\n')
 end
 
@@ -190,6 +214,25 @@ local function send_to_copilot(text, key)
   return false
 end
 
+---Wrap a copilot argv so Copilot runs without the repo's GH_TOKEN/proxy while
+---pr-review-draft/gh (scripts/gh shim) get them back via PR_REVIEW_*.
+---@return string[] cmd, table env
+local function copilot_launch(copilot_argv)
+  -- tmux ignores `-e PATH=`, so set PATH via env(1) for both backends
+  local cmd = { 'env' }
+  for _, k in ipairs { 'GH_TOKEN', 'GITHUB_TOKEN', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy' } do
+    vim.list_extend(cmd, { '-u', k })
+  end
+  table.insert(cmd, 'PATH=' .. M.script_dir .. ':' .. vim.env.PATH)
+  vim.list_extend(cmd, copilot_argv)
+  local gh_account = require 'util.gh_account'
+  return cmd, {
+    COPILOT_GITHUB_TOKEN = gh_account.token(vim.g.pr_review_copilot_user or gh_account.WORK_USER),
+    PR_REVIEW_GH_TOKEN = vim.env.GH_TOKEN,
+    PR_REVIEW_HTTPS_PROXY = gh_account.proxy,
+  }
+end
+
 ---Open Copilot CLI with a prompt: tmux split when inside tmux, else :terminal.
 ---Reuses the Copilot session for `key` (PR url / cwd; nil = any in this window).
 ---Copilot runs without GH_TOKEN/proxy, authenticated as the work account via
@@ -202,19 +245,7 @@ function M.open_copilot(prompt, key)
     return
   end
   key = key or vim.fn.getcwd()
-  -- tmux ignores `-e PATH=`, so set PATH via env(1) for both backends
-  local cmd = { 'env' }
-  for _, k in ipairs { 'GH_TOKEN', 'GITHUB_TOKEN', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy' } do
-    vim.list_extend(cmd, { '-u', k })
-  end
-  table.insert(cmd, 'PATH=' .. M.script_dir .. ':' .. vim.env.PATH)
-  vim.list_extend(cmd, M.copilot_cmd(prompt))
-  local gh_account = require 'util.gh_account'
-  local env = {
-    COPILOT_GITHUB_TOKEN = gh_account.token(vim.g.pr_review_copilot_user or gh_account.WORK_USER),
-    PR_REVIEW_GH_TOKEN = vim.env.GH_TOKEN,
-    PR_REVIEW_HTTPS_PROXY = gh_account.proxy,
-  }
+  local cmd, env = copilot_launch(M.copilot_cmd(prompt))
   if vim.env.TMUX then
     local args = { 'tmux', 'split-window', '-h', '-l', '45%', '-P', '-F', '#{pane_id}', '-c', vim.fn.getcwd() }
     if vim.env.TMUX_PANE then
@@ -247,6 +278,166 @@ function M.copilot_review()
   end)
 end
 
+-- Background drafting: headless `copilot -p` drafts into the pending review while
+-- you do something else; when done, the review opens/reloads (if you're on that
+-- PR) or you get a notification (<leader>oR opens it).
+-- Safety: the PR is prefetched by nvim, so Copilot gets no gh access; the only
+-- shell command it may run is pr-review-draft (no --allow-all, even if set for the pane).
+-- vim.g.pr_review_auto_draft = false disables the automatic run on opening a PR.
+M.jobs = {} -- PR url -> running background draft
+M.auto_seen = {} -- PR urls already considered this session
+M.last_done = nil -- PR of the most recently finished background draft
+
+local function state_file(pr, ext)
+  local owner, name = pr.repo:match '^([^/]+)/(.+)$'
+  return (summary_path(owner, name, pr.number):gsub('%.md$', ext))
+end
+
+---gh with the repo's account + proxy (same as the review pane's shim).
+local function gh(args, cb)
+  local env = { GH_TOKEN = vim.env.GH_TOKEN, HTTPS_PROXY = require('util.gh_account').proxy }
+  vim.system(vim.list_extend({ 'gh' }, args), { text = true, env = env }, function(res)
+    vim.schedule(function()
+      cb(res)
+    end)
+  end)
+end
+
+---Open (or reload) the octo review of `pr`. Skips the reload when an octo buffer
+---has unsaved edits, so a comment you're writing isn't lost.
+function M.open_review(pr)
+  pr = pr or M.last_done or M.octo_pr()
+  if not pr then
+    return notify('no PR to open', vim.log.levels.WARN)
+  end
+  local reviews = require 'octo.reviews'
+  local current = reviews.get_current_review()
+  if current and current.pull_request and current.pull_request.number == pr.number and current.pull_request.repo == pr.repo then
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.api.nvim_buf_get_name(b):match '^octo://' then
+        return notify('unsaved octo comment; save it, then <leader>oR to reload drafts', vim.log.levels.WARN)
+      end
+    end
+    reviews.close(vim.api.nvim_get_current_tabpage())
+  end
+  vim.cmd('Octo ' .. pr.url)
+  local tries = 0
+  local function resume()
+    tries = tries + 1
+    local b = _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
+    if b and b.isPullRequest and b:isPullRequest() and b.number == pr.number then
+      return reviews.resume_review()
+    end
+    if tries < 50 then
+      vim.defer_fn(resume, 200)
+    else
+      notify('PR buffer did not load; run <leader>or', vim.log.levels.WARN)
+    end
+  end
+  resume()
+end
+
+local function on_draft_done(pr, res, started)
+  M.jobs[pr.url] = nil
+  local mins = math.floor((os.time() - started) / 60 + 0.5)
+  local f = io.open(state_file(pr, '.log'), 'w')
+  if f then
+    f:write(res.stdout or '', '\n--- stderr ---\n', res.stderr or '')
+    f:close()
+  end
+  if res.code ~= 0 then
+    local err = vim.trim(res.stderr or ''):sub(-300)
+    return notify(('Copilot draft for #%d failed (%d): %s\nlog: %s'):format(pr.number, res.code, err, state_file(pr, '.log')), vim.log.levels.ERROR)
+  end
+  M.last_done = pr
+  local cmd, env = copilot_launch { M.script, 'status', pr.url }
+  vim.system(cmd, { text = true, env = env }, function(st)
+    vim.schedule(function()
+      local n = select(2, ('\n' .. (st.stdout or '')):gsub('\n%S+:%d+', ''))
+      local here = M.octo_pr()
+      local viewing = here and here.url == pr.url
+      notify(('Copilot drafted %d comment(s) for #%d in ~%dm%s'):format(n, pr.number, mins, viewing and '' or ' — <leader>oR to open'))
+      if viewing then
+        M.open_review(pr)
+      end
+    end)
+  end)
+end
+
+---Draft `pr` in the background (prefetch PR, then headless Copilot).
+function M.background_draft(pr)
+  if M.jobs[pr.url] then
+    return notify(('Copilot is already drafting #%d'):format(pr.number))
+  end
+  M.jobs[pr.url] = true
+  local ctx = { meta = state_file(pr, '.pr.json'), diff = state_file(pr, '.diff') }
+  vim.fn.mkdir(vim.fn.fnamemodify(ctx.meta, ':h'), 'p')
+  local fields = 'title,body,author,baseRefName,headRefName,headRefOid,files,labels'
+  gh({ 'pr', 'view', pr.url, '--json', fields }, function(meta)
+    gh({ 'pr', 'diff', pr.url }, function(diff)
+      if meta.code ~= 0 or diff.code ~= 0 then
+        M.jobs[pr.url] = nil
+        return notify('prefetch failed: ' .. vim.trim((meta.stderr or '') .. (diff.stderr or '')), vim.log.levels.ERROR)
+      end
+      vim.fn.writefile(vim.split(meta.stdout, '\n'), ctx.meta)
+      vim.fn.writefile(vim.split(diff.stdout, '\n'), ctx.diff)
+      local argv = {
+        'copilot', '-p', M.copilot_prompt(pr, ctx),
+        '--model', vim.g.pr_review_copilot_model or 'claude-opus-5.5',
+        '--add-dir', M.script_dir,
+        '--add-dir', vim.fn.fnamemodify(ctx.meta, ':h'),
+        '--allow-tool', 'shell(pr-review-draft:*)',
+        '--allow-all-paths',
+      }
+      local cmd, env = copilot_launch(argv)
+      local started = os.time()
+      local ok, job = pcall(vim.system, cmd, { text = true, env = env, cwd = vim.fn.getcwd() }, function(res)
+        vim.schedule(function()
+          on_draft_done(pr, res, started)
+        end)
+      end)
+      if not ok then
+        M.jobs[pr.url] = nil
+        return notify('failed to start copilot: ' .. tostring(job), vim.log.levels.ERROR)
+      end
+      M.jobs[pr.url] = job
+      notify(('Copilot drafting #%d in background — you will be notified'):format(pr.number))
+    end)
+  end)
+end
+
+---Auto-draft on opening a PR in octo: once per PR per session, only for open,
+---non-draft PRs you didn't author that have no drafted comments yet.
+function M.maybe_auto_draft()
+  if vim.g.pr_review_auto_draft == false then
+    return
+  end
+  local pr = M.octo_pr()
+  if not pr or M.auto_seen[pr.url] or M.jobs[pr.url] then
+    return
+  end
+  M.auto_seen[pr.url] = true
+  local owner, name = pr.repo:match '^([^/]+)/(.+)$'
+  gh({
+    'api', 'graphql', '-f', 'o=' .. owner, '-f', 'r=' .. name, '-F', 'n=' .. pr.number,
+    '-f', [[query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+      state isDraft viewerDidAuthor reviews(last:100){nodes{viewerDidAuthor state comments{totalCount}}}}}}]],
+    '-q', '.data.repository.pullRequest | [.reviews.nodes[] | select(.viewerDidAuthor)] as $m | "\\(.state) \\(.isDraft) \\(.viewerDidAuthor) \\([$m[] | select(.state == "PENDING") | .comments.totalCount] | add // 0) \\([$m[] | select(.state != "PENDING")] | length)"',
+  }, function(res)
+    -- skip: closed/draft PRs, your own PRs, already drafted, or already reviewed by you
+    local state, draft, mine, pending, reviewed = vim.trim(res.stdout or ''):match '^(%S+) (%S+) (%S+) (%d+) (%d+)$'
+    if res.code ~= 0 or state ~= 'OPEN' or draft == 'true' or mine == 'true' or tonumber(pending) > 0 or tonumber(reviewed) > 0 then
+      return
+    end
+    M.background_draft(pr)
+  end)
+end
+
+---<leader>oA: background draft for the PR in context (no auto-draft checks).
+function M.background_review()
+  M.current_pr(M.background_draft)
+end
+
 ---<leader>oq: send file:line(s) + a question to the running Copilot session.
 function M.ask_copilot()
   local mode = vim.fn.mode()
@@ -259,19 +450,14 @@ function M.ask_copilot()
     vim.api.nvim_feedkeys(vim.keycode '<Esc>', 'nx', false)
   end
   local file = vim.fn.expand '%:.'
-  local key -- PR session when in an octo review/PR buffer; else a Copilot pane in this window
   local review = package.loaded['octo'] and require('octo.reviews').get_current_review()
   if review then
     local f = review.layout and review.layout:get_current_file()
     file = f and f.path or file
-    local pr = review.pull_request
-    key = pr and ('https://github.com/%s/pull/%d'):format(pr.repo, pr.number)
-  else
-    local buf = package.loaded['octo'] and _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
-    if buf and buf:isPullRequest() then
-      key = ('https://github.com/%s/pull/%d'):format(buf.repo, buf.number)
-    end
   end
+  -- PR session when in an octo review/PR buffer; else a Copilot pane in this window
+  local pr = M.octo_pr()
+  local key = pr and pr.url
   local ref = l1 == l2 and ('%s:%d'):format(file, l1) or ('%s:%d-%d'):format(file, l1, l2)
   vim.ui.input({ prompt = 'Ask Copilot about ' .. ref .. ': ' }, function(q)
     if not q or q == '' then
@@ -486,6 +672,17 @@ function M.setup()
   map('<leader>of', '<cmd>Octo pr changes<CR>', 'PR: changed [f]iles')
   map('<leader>ob', '<cmd>Octo pr browser<CR>', 'PR: open in [b]rowser')
   map('<leader>oa', M.copilot_review, 'Copilot: draft review ([a]gent)')
+  map('<leader>oA', M.background_review, 'Copilot: draft review in background')
+  map('<leader>oR', function()
+    M.open_review()
+  end, 'Review: open/reload with Copilot drafts')
+  vim.api.nvim_create_autocmd('BufEnter', {
+    group = vim.api.nvim_create_augroup('PrReviewAutoDraft', { clear = true }),
+    pattern = 'octo://*',
+    callback = function()
+      vim.schedule(M.maybe_auto_draft)
+    end,
+  })
   map('<leader>oq', M.ask_copilot, 'Copilot: ask about line/selection', { 'n', 'x' })
   map('<leader>oi', M.draft_status, 'Review: drafted comments [i]nfo')
   map('<leader>ow', M.toggle_wrap, 'Review: toggle diff [w]rap')
