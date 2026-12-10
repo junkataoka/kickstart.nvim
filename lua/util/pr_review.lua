@@ -96,7 +96,15 @@ function M.copilot_cmd(prompt, mode)
   return cmd
 end
 
-M.pane = nil -- tmux pane id or nvim terminal job/buffer of the Copilot session
+-- Copilot sessions keyed by PR url (else cwd), so reviewing several PRs in
+-- parallel (separate tmux windows/nvims) keeps one Copilot session per PR.
+-- Value: { tmux = pane_id } or { chan = job, buf = bufnr }.
+M.panes = {}
+
+---Session key: PR url when known, else cwd.
+local function session_key(pr)
+  return pr and pr.url or vim.fn.getcwd()
+end
 
 ---Pane exists and still runs Copilot (not a shell left after Copilot exited).
 local function tmux_pane_alive(id)
@@ -122,42 +130,55 @@ local function show_tmux_pane(id)
   vim.fn.system { 'tmux', 'select-pane', '-t', id }
 end
 
----Copilot pane for this cwd: the remembered one, else a tagged pane in this tmux
----session (survives nvim restarts).
-local function find_tmux_pane()
-  local cwd = vim.fn.getcwd()
-  if M.pane and M.pane.tmux and M.pane.cwd == cwd and tmux_pane_alive(M.pane.tmux) then
-    return M.pane.tmux
+---Live Copilot pane for `key`: remembered, else tagged in this tmux session
+---(survives nvim restarts). key == nil: any tagged Copilot pane in nvim's window.
+local function find_tmux_pane(key)
+  local p = key and M.panes[key]
+  if p and p.tmux and tmux_pane_alive(p.tmux) then
+    return p.tmux
   end
-  local out = vim.fn.system { 'tmux', 'list-panes', '-s', '-F', '#{pane_id}\t#{@pr_review_copilot}' }
+  local args = { 'tmux', 'list-panes', '-F', '#{pane_id}\t#{@pr_review_copilot}' }
+  if key then
+    table.insert(args, '-s')
+  elseif vim.env.TMUX_PANE then
+    vim.list_extend(args, { '-t', vim.env.TMUX_PANE })
+  end
+  local out = vim.fn.system(args)
   if vim.v.shell_error ~= 0 then
     return nil
   end
   for line in out:gmatch '[^\n]+' do
     local id, tag = line:match '^(%%%d+)\t(.*)$'
-    if id and tag == cwd and tmux_pane_alive(id) then
+    if id and tag ~= '' and (key == nil or tag == key) and tmux_pane_alive(id) then
       return id
     end
   end
 end
 
----Send text to the running Copilot session (if any) and focus it.
+---Send text to the running Copilot session for `key` (if any) and focus it.
 ---Newlines would submit early, so the text is sent as one line.
 ---@return boolean sent
-local function send_to_copilot(text)
+local function send_to_copilot(text, key)
   text = text:gsub('\n', ' ')
   if vim.env.TMUX then
-    local id = find_tmux_pane()
+    local id = find_tmux_pane(key)
     if not id then
       return false
     end
-    M.pane = { tmux = id, cwd = vim.fn.getcwd() }
+    if key then
+      M.panes[key] = { tmux = id }
+    end
     vim.fn.system { 'tmux', 'send-keys', '-t', id, '-l', text }
     vim.fn.system { 'tmux', 'send-keys', '-t', id, 'Enter' }
     show_tmux_pane(id)
     return true
   end
-  local p = M.pane
+  local p = M.panes[key or vim.fn.getcwd()]
+  if not key and not p then
+    for _, v in pairs(M.panes) do
+      p = v
+    end
+  end
   if p and p.chan and vim.api.nvim_buf_is_valid(p.buf) and vim.fn.jobwait({ p.chan }, 0)[1] == -1 then
     vim.fn.chansend(p.chan, text .. '\r')
     local win = vim.fn.bufwinid(p.buf)
@@ -170,15 +191,17 @@ local function send_to_copilot(text)
 end
 
 ---Open Copilot CLI with a prompt: tmux split when inside tmux, else :terminal.
----Reuses this repo's existing Copilot pane when there is one.
+---Reuses the Copilot session for `key` (PR url / cwd; nil = any in this window).
 ---Copilot runs without GH_TOKEN/proxy, authenticated as the work account via
 ---COPILOT_GITHUB_TOKEN (never the repo's gh account, e.g. stargate, whose org
 ---policy overrides the model) and talks to the API directly;
 ---the scripts/gh shim re-applies the repo's token/proxy from PR_REVIEW_*.
-function M.open_copilot(prompt)
-  if send_to_copilot(prompt) then
+---@param key? string
+function M.open_copilot(prompt, key)
+  if send_to_copilot(prompt, key) then
     return
   end
+  key = key or vim.fn.getcwd()
   -- tmux ignores `-e PATH=`, so set PATH via env(1) for both backends
   local cmd = { 'env' }
   for _, k in ipairs { 'GH_TOKEN', 'GITHUB_TOKEN', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy' } do
@@ -205,12 +228,13 @@ function M.open_copilot(prompt)
     if vim.v.shell_error ~= 0 then
       return notify('tmux split failed: ' .. out, vim.log.levels.ERROR)
     end
-    M.pane = { tmux = vim.trim(out), cwd = vim.fn.getcwd() }
-    vim.fn.system { 'tmux', 'set-option', '-p', '-t', M.pane.tmux, '@pr_review_copilot', M.pane.cwd }
+    local id = vim.trim(out)
+    M.panes[key] = { tmux = id }
+    vim.fn.system { 'tmux', 'set-option', '-p', '-t', id, '@pr_review_copilot', key }
   else
     vim.cmd 'botright vnew'
     local chan = vim.fn.jobstart(cmd, { term = true, env = env })
-    M.pane = { chan = chan, buf = vim.api.nvim_get_current_buf() }
+    M.panes[key] = { chan = chan, buf = vim.api.nvim_get_current_buf() }
     vim.cmd.startinsert()
   end
 end
@@ -218,7 +242,7 @@ end
 ---<leader>oa: ask Copilot to draft a review of the PR in context.
 function M.copilot_review()
   M.current_pr(function(pr)
-    M.open_copilot(M.copilot_prompt(pr))
+    M.open_copilot(M.copilot_prompt(pr), session_key(pr))
     notify(('Copilot drafting review for #%d — <leader>or to load drafts'):format(pr.number))
   end)
 end
@@ -235,10 +259,18 @@ function M.ask_copilot()
     vim.api.nvim_feedkeys(vim.keycode '<Esc>', 'nx', false)
   end
   local file = vim.fn.expand '%:.'
+  local key -- PR session when in an octo review/PR buffer; else a Copilot pane in this window
   local review = package.loaded['octo'] and require('octo.reviews').get_current_review()
   if review then
     local f = review.layout and review.layout:get_current_file()
     file = f and f.path or file
+    local pr = review.pull_request
+    key = pr and ('https://github.com/%s/pull/%d'):format(pr.repo, pr.number)
+  else
+    local buf = package.loaded['octo'] and _G.octo_buffers and _G.octo_buffers[vim.api.nvim_get_current_buf()]
+    if buf and buf:isPullRequest() then
+      key = ('https://github.com/%s/pull/%d'):format(buf.repo, buf.number)
+    end
   end
   local ref = l1 == l2 and ('%s:%d'):format(file, l1) or ('%s:%d-%d'):format(file, l1, l2)
   vim.ui.input({ prompt = 'Ask Copilot about ' .. ref .. ': ' }, function(q)
@@ -246,7 +278,7 @@ function M.ask_copilot()
       return
     end
     local text = ('About %s: %s (if it warrants a review comment, draft it with pr-review-draft)'):format(ref, q)
-    M.open_copilot(text)
+    M.open_copilot(text, key)
   end)
 end
 
