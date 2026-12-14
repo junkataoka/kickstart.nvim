@@ -11,9 +11,8 @@
 #
 # <pr> is a number (repo = cwd) or a PR URL. Lines are RIGHT-side (new file)
 # line numbers and must fall inside the PR diff hunks.
-# The summary is kept locally (GitHub can't set a body on a pending review
-# created without one, and octo's submit window overwrites it anyway); nvim
-# prefills octo's submit window from it.
+# The summary is saved locally (nvim prefills octo's submit window from it) and
+# as the pending review's body, so a summary-only review still exists on GitHub.
 set -euo pipefail
 
 die() { echo "pr-review-draft: $*" >&2; exit 1; }
@@ -33,12 +32,13 @@ pending_review() { # prints "<pr_node_id> <review_id or empty>"
     -q '.data.repository.pullRequest | "\(.id) \([.reviews.nodes[] | select(.viewerDidAuthor) | .id][0] // "")"'
 }
 
-ensure_review() {
-  local pr_id review_id
+ensure_review() { # created with a body: GitHub can't add one later to a body-less pending review
+  local pr_id review_id body='_Copilot draft review — summary pending._'
   read -r pr_id review_id < <(pending_review)
   if [ -z "$review_id" ]; then
-    review_id=$(gql -f pr="$pr_id" -f query='
-      mutation($pr:ID!){addPullRequestReview(input:{pullRequestId:$pr}){pullRequestReview{id}}}' \
+    [ -s "$summary_file" ] && body=$(cat "$summary_file")
+    review_id=$(gql -f pr="$pr_id" -f body="$body" -f query='
+      mutation($pr:ID!,$body:String!){addPullRequestReview(input:{pullRequestId:$pr,body:$body}){pullRequestReview{id}}}' \
       -q .data.addPullRequestReview.pullRequestReview.id)
   fi
   [ -n "$review_id" ] || die "could not create pending review"
@@ -68,6 +68,15 @@ case $cmd in
     body=$(cat); [ -n "$body" ] || die "empty body on stdin"
     mkdir -p "$(dirname "$summary_file")"
     printf '%s\n' "$body" > "$summary_file"
+    # Also keep it on GitHub so a summary-only review (no findings) still has a pending review.
+    read -r _ rid < <(pending_review)
+    if [ -z "$rid" ]; then
+      ensure_review >/dev/null
+    else
+      gql -f rid="$rid" -f body="$body" -f query='
+        mutation($rid:ID!,$body:String!){updatePullRequestReview(input:{pullRequestReviewId:$rid,body:$body}){pullRequestReview{id}}}' \
+        >/dev/null 2>&1 || true
+    fi
     echo "summary drafted: $summary_file"
     ;;
   summary-path) echo "$summary_file" ;;
